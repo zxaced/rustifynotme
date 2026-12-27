@@ -1776,15 +1776,45 @@ impl Engine {
     /// `None` means another command took over.
     fn wait_for_load(
         &mut self,
-        load: &Load,
+        load: &Arc<Load>,
     ) -> Option<Result<Loaded, SpotifyError>> {
+        self.wait_with_retry(load.clone(), Duration::from_secs(15), |loader, uri| {
+            loader.open(uri, true)
+        })
+    }
+
+    fn wait_with_retry(
+        &mut self,
+        mut load: Arc<Load>,
+        timeout: Duration,
+        restart: impl FnOnce(&Loader, &str) -> Arc<Load>,
+    ) -> Option<Result<Loaded, SpotifyError>> {
+        let mut restart = Some(restart);
         loop {
-            if self.drain_during_load() {
-                return None;
+            let started = Instant::now();
+            loop {
+                if self.drain_during_load() {
+                    return None;
+                }
+                // A download can be waiting for metadata or for its first
+                // playable bytes. Bound both, but never time out a playing stream.
+                if let Some(res) = load.wait(Duration::from_millis(15)) {
+                    return Some(res);
+                }
+                if started.elapsed() >= timeout {
+                    break;
+                }
             }
-            if let Some(res) = load.wait(Duration::from_millis(15)) {
-                return Some(res);
-            }
+            // Remove the stalled request before open() can join it again.
+            self.release_load(None);
+            let Some(reopen) = restart.take() else {
+                return Some(Err(SpotifyError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Audio did not start after two attempts. Check your connection or try another track.",
+                ))));
+            };
+            load = reopen(&self.loader, &load.uri);
+            self.active = Some(load.clone());
         }
     }
 
@@ -3968,6 +3998,41 @@ mod blends {
         let load = engine.loader.stalled("spotify:track:a");
         engine.active = Some(load.clone());
         (engine, tx, load)
+    }
+
+    #[test]
+    fn stalled_audio_retries_once_and_releases_the_download() {
+        let (mut engine, _tx, load) = loading();
+        let mut retries = 0;
+        let result = engine.wait_with_retry(load.clone(), Duration::ZERO, |loader, uri| {
+            retries += 1;
+            assert_eq!(uri, "spotify:track:a");
+            assert!(!loader.loading(uri));
+            loader.stalled(uri)
+        });
+        assert!(matches!(result, Some(Err(SpotifyError::Io(e)))
+            if e.kind() == std::io::ErrorKind::TimedOut));
+        assert_eq!(retries, 1);
+        assert!(engine.active.is_none());
+        assert!(!engine.loader.loading(&load.uri));
+    }
+
+    #[test]
+    fn stalled_audio_recovers_with_a_fresh_stream() {
+        let (mut engine, _tx, load) = loading();
+        let result = engine.wait_with_retry(load.clone(), Duration::ZERO, |loader, uri| {
+            let fresh = loader.stalled(uri);
+            assert!(!Arc::ptr_eq(&load, &fresh));
+            let audio = rustify_audio::GrowingAudio::in_memory();
+            audio
+                .push(&vec![9; rustify_audio::growing::START_BYTES as usize])
+                .unwrap();
+            fresh.ready(2, audio);
+            fresh
+        });
+        assert!(matches!(result, Some(Ok(Loaded::Stream(2, _)))));
+        assert!(engine.active.is_some());
+        engine.release_load(None);
     }
 
     #[test]
